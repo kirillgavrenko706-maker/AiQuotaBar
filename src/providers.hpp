@@ -395,28 +395,87 @@ inline std::wstring find_agy_cli() {
     return L"";
 }
 
-inline std::string run_hidden_command(const std::wstring& cmdLine, DWORD timeoutMs = 10000) {
-    SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
-    HANDLE hRead = nullptr, hWrite = nullptr;
-    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return "";
-    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+// Runs a CLI command inside a headless Windows ConPTY pseudo-console so neither
+// the process nor ANY of its console child/grandchild processes can ever flash a
+// visible cmd/conhost/Windows Terminal window on screen.
+inline std::string run_hidden_command(const std::wstring& cmdLine, DWORD timeoutMs = 11000) {
+    HANDLE ptyInR = nullptr, ptyInW = nullptr, ptyOutR = nullptr, ptyOutW = nullptr;
+    CreatePipe(&ptyInR, &ptyInW, nullptr, 0);
+    CreatePipe(&ptyOutR, &ptyOutW, nullptr, 0);
 
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.hStdOutput = hWrite;
-    si.hStdError = hWrite;
-    si.wShowWindow = SW_HIDE;
+    HPCON hPC = nullptr;
+    COORD ptySize{ 120, 30 };
+    HRESULT hrPty = CreatePseudoConsole(ptySize, ptyInR, ptyOutW, 0, &hPC);
+    if (ptyInR) CloseHandle(ptyInR);
+    if (ptyOutW) CloseHandle(ptyOutW);
+
+    SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
+    HANDLE outR = nullptr, outW = nullptr, inR = nullptr, inW = nullptr;
+    if (!CreatePipe(&outR, &outW, &sa, 0)) {
+        if (hPC) ClosePseudoConsole(hPC);
+        if (ptyInW) CloseHandle(ptyInW);
+        if (ptyOutR) CloseHandle(ptyOutR);
+        return "";
+    }
+    SetHandleInformation(outR, HANDLE_FLAG_INHERIT, 0);
+    CreatePipe(&inR, &inW, &sa, 0);
+    if (inW) {
+        SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0);
+        CloseHandle(inW); // immediate EOF on stdin
+    }
+
+    STARTUPINFOEXW siEx{};
+    siEx.StartupInfo.cb = sizeof(siEx);
+    siEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    siEx.StartupInfo.hStdInput = inR;
+    siEx.StartupInfo.hStdOutput = outW;
+    siEx.StartupInfo.hStdError = outW;
+    siEx.StartupInfo.wShowWindow = SW_HIDE;
+
+    SIZE_T attrSize = 0;
+    std::vector<BYTE> attrBuf;
+    bool hasAttr = false;
+    if (SUCCEEDED(hrPty) && hPC) {
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+        if (attrSize > 0) {
+            attrBuf.resize(attrSize);
+            siEx.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)attrBuf.data();
+            if (InitializeProcThreadAttributeList(siEx.lpAttributeList, 1, 0, &attrSize)) {
+                if (UpdateProcThreadAttribute(siEx.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, hPC, sizeof(hPC), nullptr, nullptr)) {
+                    hasAttr = true;
+                }
+            }
+        }
+    }
+
+    // Job object guarantees any leftover grandchild is reaped when we finish
+    HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
+    if (hJob) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+    }
 
     PROCESS_INFORMATION pi{};
     std::wstring mutableCmd = cmdLine;
+    DWORD flags = EXTENDED_STARTUPINFO_PRESENT | (hasAttr ? 0 : CREATE_NO_WINDOW);
     BOOL ok = CreateProcessW(nullptr, &mutableCmd[0], nullptr, nullptr, TRUE,
-                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    CloseHandle(hWrite);
+                             flags, nullptr, nullptr, &siEx.StartupInfo, &pi);
+
+    CloseHandle(outW);
+    if (inR) CloseHandle(inR);
+    if (hasAttr) DeleteProcThreadAttributeList(siEx.lpAttributeList);
+
     if (!ok) {
-        CloseHandle(hRead);
+        CloseHandle(outR);
+        if (hJob) CloseHandle(hJob);
+        if (hPC) ClosePseudoConsole(hPC);
+        if (ptyInW) CloseHandle(ptyInW);
+        if (ptyOutR) CloseHandle(ptyOutR);
         return "";
     }
+
+    if (hJob) AssignProcessToJobObject(hJob, pi.hProcess);
 
     std::string out;
     char buf[4096];
@@ -424,16 +483,22 @@ inline std::string run_hidden_command(const std::wstring& cmdLine, DWORD timeout
     DWORD startTick = GetTickCount();
 
     while (true) {
+        // Drain ConPTY output pipe so child processes never block
+        DWORD pAvail = 0;
+        if (ptyOutR && PeekNamedPipe(ptyOutR, nullptr, 0, nullptr, &pAvail, nullptr) && pAvail > 0) {
+            ReadFile(ptyOutR, buf, std::min<DWORD>(pAvail, sizeof(buf)), &bytesRead, nullptr);
+        }
+
         DWORD avail = 0;
-        if (PeekNamedPipe(hRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
-            if (ReadFile(hRead, buf, std::min<DWORD>(avail, sizeof(buf)), &bytesRead, nullptr) && bytesRead > 0) {
+        if (PeekNamedPipe(outR, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            if (ReadFile(outR, buf, std::min<DWORD>(avail, sizeof(buf)), &bytesRead, nullptr) && bytesRead > 0) {
                 out.append(buf, bytesRead);
                 if (out.size() > 512 * 1024) break;
             }
         } else {
-            if (WaitForSingleObject(pi.hProcess, 40) == WAIT_OBJECT_0) {
-                while (PeekNamedPipe(hRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
-                    if (!ReadFile(hRead, buf, std::min<DWORD>(avail, sizeof(buf)), &bytesRead, nullptr) || bytesRead == 0) break;
+            if (WaitForSingleObject(pi.hProcess, 35) == WAIT_OBJECT_0) {
+                while (PeekNamedPipe(outR, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                    if (!ReadFile(outR, buf, std::min<DWORD>(avail, sizeof(buf)), &bytesRead, nullptr) || bytesRead == 0) break;
                     out.append(buf, bytesRead);
                 }
                 break;
@@ -449,7 +514,11 @@ inline std::string run_hidden_command(const std::wstring& cmdLine, DWORD timeout
     GetExitCodeProcess(pi.hProcess, &exitCode);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    CloseHandle(hRead);
+    CloseHandle(outR);
+    if (hJob) CloseHandle(hJob);
+    if (hPC) ClosePseudoConsole(hPC);
+    if (ptyInW) CloseHandle(ptyInW);
+    if (ptyOutR) CloseHandle(ptyOutR);
     return exitCode == 0 ? out : "";
 }
 
