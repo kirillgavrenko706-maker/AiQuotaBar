@@ -1,0 +1,9 @@
+# Build artifacts & release archives
+AiQuotaBar.exe
+*.exe
+*.o
+*.obj
+*.pdb
+*.zip
+dist/
+config.ini
